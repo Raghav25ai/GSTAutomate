@@ -1,1 +1,281 @@
-
+ (cd "$(git rev-parse --show-toplevel)" && git apply --3way <<'EOF' 
+diff --git a/GSTAnalyser b/GSTAnalyser
+index 8b137891791fe96927ad78e64b0aad7bded08bdc..ddf3a8f6f72936f651d5f1de6a3200c62b623c56 100644
+--- a/GSTAnalyser
++++ b/GSTAnalyser
+@@ -1 +1 @@
+-
++Use GSTAnalyser.py (this file is kept for compatibility).
+diff --git a/GSTAnalyser.py b/GSTAnalyser.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..541aefe01f83865886dae4a2650e866497620183
+--- /dev/null
++++ b/GSTAnalyser.py
+@@ -0,0 +1,217 @@
++#!/usr/bin/env python3
++"""GST ITC Analyzer
++
++Reads GST purchase data from Excel, calculates ITC eligibility, and exports
++an Excel dashboard summary.
++
++Expected input columns (case-insensitive):
++- gstin (optional)
++- invoice_no / invoice_number (optional)
++- taxable_value
++- gst_rate (as percent, e.g. 18)
++- item_type (goods/services)
++- business_use_percent (0-100)
++- blocked_credit (yes/no or true/false; optional)
++- reverse_charge (yes/no or true/false; optional)
++
++Usage:
++    python GSTAnalyser.py input.xlsx --sheet Purchases --output gst_dashboard.xlsx
++"""
++
++from __future__ import annotations
++
++import argparse
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Dict, Iterable
++
++import pandas as pd
++
++
++TRUE_VALUES = {"y", "yes", "true", "1", "t"}
++
++
++@dataclass
++class GSTSummary:
++    total_invoices: int
++    total_taxable_value: float
++    total_gst: float
++    eligible_itc: float
++    ineligible_itc: float
++    eligible_ratio: float
++
++
++ALIASES: Dict[str, Iterable[str]] = {
++    "gstin": ("gstin", "supplier_gstin"),
++    "invoice_no": ("invoice_no", "invoice", "invoice_number", "inv_no"),
++    "taxable_value": ("taxable_value", "taxable", "amount", "base_amount"),
++    "gst_rate": ("gst_rate", "rate", "tax_rate", "gst%", "gst_percent"),
++    "item_type": ("item_type", "supply_type", "nature"),
++    "business_use_percent": (
++        "business_use_percent",
++        "business_use",
++        "business_pct",
++        "biz_use_percent",
++    ),
++    "blocked_credit": ("blocked_credit", "blocked", "is_blocked"),
++    "reverse_charge": ("reverse_charge", "rcm", "is_reverse_charge"),
++}
++
++
++def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
++    renamed = {}
++    lower_to_original = {col.strip().lower(): col for col in df.columns}
++
++    for canonical, names in ALIASES.items():
++        for name in names:
++            if name in lower_to_original:
++                renamed[lower_to_original[name]] = canonical
++                break
++
++    normalized = df.rename(columns=renamed).copy()
++
++    required = {"taxable_value", "gst_rate", "business_use_percent", "item_type"}
++    missing = sorted(col for col in required if col not in normalized.columns)
++    if missing:
++        raise ValueError(
++            "Missing required columns in Excel data: " + ", ".join(missing)
++        )
++
++    for optional in ("blocked_credit", "reverse_charge"):
++        if optional not in normalized.columns:
++            normalized[optional] = "no"
++
++    for optional in ("gstin", "invoice_no"):
++        if optional not in normalized.columns:
++            normalized[optional] = ""
++
++    return normalized
++
++
++def to_bool_series(series: pd.Series) -> pd.Series:
++    return (
++        series.fillna("no")
++        .astype(str)
++        .str.strip()
++        .str.lower()
++        .isin(TRUE_VALUES)
++    )
++
++
++def calculate_itc(df: pd.DataFrame) -> tuple[pd.DataFrame, GSTSummary]:
++    working = normalize_columns(df)
++
++    working["taxable_value"] = pd.to_numeric(working["taxable_value"], errors="coerce").fillna(0.0)
++    working["gst_rate"] = pd.to_numeric(working["gst_rate"], errors="coerce").fillna(0.0)
++    working["business_use_percent"] = (
++        pd.to_numeric(working["business_use_percent"], errors="coerce").fillna(0.0).clip(0, 100)
++    )
++
++    working["blocked_credit"] = to_bool_series(working["blocked_credit"])
++    working["reverse_charge"] = to_bool_series(working["reverse_charge"])
++
++    working["item_type"] = (
++        working["item_type"].fillna("goods").astype(str).str.strip().str.lower()
++    )
++    working["item_type"] = working["item_type"].where(
++        working["item_type"].isin(["goods", "services"]), "goods"
++    )
++
++    working["gst_amount"] = working["taxable_value"] * working["gst_rate"] / 100.0
++
++    # ITC is ineligible for blocked credits and reverse-charge entries in this rule set.
++    eligible_mask = ~(working["blocked_credit"] | working["reverse_charge"])
++    working["itc_eligible_amount"] = (
++        working["gst_amount"] * working["business_use_percent"] / 100.0
++    ).where(eligible_mask, 0.0)
++    working["itc_ineligible_amount"] = working["gst_amount"] - working["itc_eligible_amount"]
++
++    summary = GSTSummary(
++        total_invoices=len(working),
++        total_taxable_value=float(working["taxable_value"].sum()),
++        total_gst=float(working["gst_amount"].sum()),
++        eligible_itc=float(working["itc_eligible_amount"].sum()),
++        ineligible_itc=float(working["itc_ineligible_amount"].sum()),
++        eligible_ratio=(
++            float(working["itc_eligible_amount"].sum())
++            / float(working["gst_amount"].sum())
++            if float(working["gst_amount"].sum())
++            else 0.0
++        ),
++    )
++
++    return working, summary
++
++
++def export_dashboard(detailed: pd.DataFrame, summary: GSTSummary, output_path: Path) -> None:
++    summary_df = pd.DataFrame(
++        {
++            "metric": [
++                "Total invoices",
++                "Total taxable value",
++                "Total GST",
++                "Eligible ITC",
++                "Ineligible ITC",
++                "Eligible ITC ratio",
++            ],
++            "value": [
++                summary.total_invoices,
++                round(summary.total_taxable_value, 2),
++                round(summary.total_gst, 2),
++                round(summary.eligible_itc, 2),
++                round(summary.ineligible_itc, 2),
++                f"{summary.eligible_ratio:.2%}",
++            ],
++        }
++    )
++
++    by_type = (
++        detailed.groupby("item_type", as_index=False)[
++            ["taxable_value", "gst_amount", "itc_eligible_amount", "itc_ineligible_amount"]
++        ]
++        .sum()
++        .rename(
++            columns={
++                "taxable_value": "taxable_value_total",
++                "gst_amount": "gst_total",
++                "itc_eligible_amount": "eligible_itc_total",
++                "itc_ineligible_amount": "ineligible_itc_total",
++            }
++        )
++    )
++
++    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
++        detailed.to_excel(writer, sheet_name="Detailed_ITC", index=False)
++        summary_df.to_excel(writer, sheet_name="Dashboard", index=False)
++        by_type.to_excel(writer, sheet_name="ITC_By_Item_Type", index=False)
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser(
++        description="Read GST data from Excel, calculate ITC eligibility, and export dashboard."
++    )
++    parser.add_argument("input", type=Path, help="Input Excel path")
++    parser.add_argument("--sheet", default=0, help="Sheet name or index (default: first sheet)")
++    parser.add_argument(
++        "--output",
++        type=Path,
++        default=Path("gst_summary_dashboard.xlsx"),
++        help="Output Excel path",
++    )
++    return parser.parse_args()
++
++
++def main() -> None:
++    args = parse_args()
++
++    if not args.input.exists():
++        raise FileNotFoundError(f"Input file not found: {args.input}")
++
++    df = pd.read_excel(args.input, sheet_name=args.sheet)
++    detailed, summary = calculate_itc(df)
++    export_dashboard(detailed, summary, args.output)
++    print(f"Dashboard exported successfully: {args.output}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..1108f4cf3ca90e4b12aeeefa29912de5897ad25d
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,41 @@
++# GST ITC Analyzer
++
++`GSTAnalyser.py` is a Python script that:
++
++- Reads GST purchase data from Excel
++- Calculates ITC eligibility
++- Exports a summary dashboard to Excel
++
++## Install dependencies
++
++```bash
++pip install pandas openpyxl
++```
++
++## Usage
++
++```bash
++python GSTAnalyser.py purchases.xlsx --sheet Purchases --output gst_dashboard.xlsx
++```
++
++## Required input columns
++
++- `taxable_value`
++- `gst_rate`
++- `business_use_percent`
++- `item_type` (`goods` or `services`)
++
++Optional columns:
++
++- `gstin`
++- `invoice_no`
++- `blocked_credit` (`yes/no`)
++- `reverse_charge` (`yes/no`)
++
++Column names are matched case-insensitively and common aliases are accepted.
++
++## Output sheets
++
++- `Detailed_ITC`: line-level GST and ITC calculations
++- `Dashboard`: key totals and eligibility ratio
++- `ITC_By_Item_Type`: grouped summary by goods/services
+ 
+EOF
+)
